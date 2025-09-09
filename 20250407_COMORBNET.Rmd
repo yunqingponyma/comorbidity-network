@@ -1,0 +1,2036 @@
+---
+title: "Comorbidity Network Analysis"
+output: html_document
+date: "2024-09-04"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+options(scipen = 200)
+library(haven)
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(stringr)
+library(gtsummary)
+library(igraph)
+```
+
+# Data
+
+```{r}
+### DHEC cases data
+# df_dhec_cases <- read_sas('.\\Data\\li_dhec_cases0821.sas7bdat')
+# df_dhec_cases <- read_sas('C:\\ResearchWork_Yunqing\\Data\\HIV Data_8.26.21\\li_dhec_cases0821.sas7bdat')
+df_dhec_cases <- read_sas('D:\\OneDrive - University of South Carolina\\Research\\Previous\\N3C\\APHA - Non-AIDS related cancer\\SAS code\\Data\\NADC\\li_dhec_cases0821.sas7bdat')
+
+### DHEC cases data cleaning
+df_dhec_cases_cleaned <- df_dhec_cases %>%
+    mutate(
+        # get AIDS/HIV diagnosis year
+        AIDS_DX_year = as.numeric(substr(DATE_OF_AIDS_DX, 1, 4)),
+        HIV_DX_year = as.numeric(substr(DATE_OF_HIV_DX, 1, 4)),
+        
+        # get AIDS/HIV diagnosis month
+        AIDS_DX_month = substr(DATE_OF_AIDS_DX, 5, 6),
+        HIV_DX_month = substr(DATE_OF_HIV_DX, 5, 6),
+        
+        # if no month, set to '06'
+        AIDS_DX_month = ifelse(AIDS_DX_month == '..', '06', AIDS_DX_month),
+        HIV_DX_month = ifelse(HIV_DX_month == '..', '06', HIV_DX_month),
+        
+        # format
+        AIDS_DX_month = as.numeric(AIDS_DX_month),
+        HIV_DX_month = as.numeric(HIV_DX_month),
+        
+        # use earlier diagnosis time as the dx_yr and dx_mth
+        dx_yr = ifelse(is.na(AIDS_DX_year) & !is.na(HIV_DX_year),HIV_DX_year,
+                 ifelse(!is.na(AIDS_DX_year) & is.na(HIV_DX_year),AIDS_DX_year,
+                  ifelse(AIDS_DX_year + AIDS_DX_month / 12 < HIV_DX_year + HIV_DX_month / 12, AIDS_DX_year, HIV_DX_year))),
+        dx_mth = ifelse(is.na(AIDS_DX_month) & !is.na(HIV_DX_month),HIV_DX_month,
+                       ifelse(!is.na(AIDS_DX_month) & is.na(HIV_DX_month),AIDS_DX_month,
+                        ifelse(AIDS_DX_year + AIDS_DX_month / 12 < HIV_DX_year + HIV_DX_month / 12, AIDS_DX_month, HIV_DX_month))),
+        
+        # set death time
+        d_yr = as.numeric(substr(DEATH_HARS, 1, 4)),
+        d_mth = as.numeric(substr(DEATH_HARS, 5, 6))
+    ) %>%
+    
+    # select useful variables
+    select(-c(BIRTH_HARS, DEATH_HARS, DATE_OF_HIV_DX, AIDS_DX_year, HIV_DX_year, AIDS_DX_month, HIV_DX_month)) %>%
+    
+    # remove nonsense observations (die before diagnosis)
+    filter(is.na(d_yr) | is.na(dx_yr) | (d_yr + d_mth / 12 >= dx_yr + dx_mth / 12)) %>%
+    
+    mutate(
+        # set age group
+        age = ifelse(is.na(AGE_AT_AIDS_DX), AGE_AT_HIV_DX, AGE_AT_AIDS_DX),
+        agegp = cut(age, breaks = c(0, 30, 40, 50, 60, 150), include.lowest = T,
+                    labels = c('[18,30)','[30,40)','[40,50)','[50,60)','[60,.)')),
+        
+        # set sex
+        sex = as.factor(SEX_HARS),
+        
+        # set race
+        race = as.factor(ifelse(RACE_HARS %in% c('Black', 'White', 'Hisp'), RACE_HARS, 'Others')),
+        
+        # set risk
+        risk = case_when(RISK_HARS %in% c('01) MSM') ~ 'MSM',
+                         RISK_HARS %in% c('02) Injecting Drug Use', '03) MSM/Injecting Drug Use') ~ 'Injecting',
+                         RISK_HARS %in% c("05) Heterosexual") ~ "Heterosexual"),
+        risk = as.factor(ifelse(is.na(risk), 'Others', risk))
+        ) %>%
+    
+    # select useful variables
+    select(-c(AGE_AT_AIDS_DX, AGE_AT_HIV_DX, SEX_HARS, RACE_HARS, RISK_HARS)) %>%
+    
+    mutate(
+        # get counties
+        COUNTY_AT_AIDS_DX = ifelse(COUNTY_AT_AIDS_DX == '', COUNTY_AT_HIV_DX, COUNTY_AT_AIDS_DX),
+        county = COUNTY_AT_AIDS_DX,
+        
+        # format
+        county = ifelse(COUNTY_AT_AIDS_DX == '*AIKEN CO.', 'AIKEN CO.',
+                  ifelse(COUNTY_AT_AIDS_DX == 'ALLEN CO.', 'ALLENDALE CO.',
+                   ifelse(COUNTY_AT_AIDS_DX %in% c('******BERKELEY CO','*BERKELEY'), 'BERKELEY CO.',
+                    ifelse(COUNTY_AT_AIDS_DX %in% c('**CHARLESTON','*CHARLESTON','*CHARLESTON C',
+                                                    'CHARLES CO.', '***CHARLESTON'), 'CHARLESTON CO.',
+                     ifelse(COUNTY_AT_AIDS_DX == '*DARLINGTON', 'DARLINGTON CO.',
+                      ifelse(COUNTY_AT_AIDS_DX %in% c('*****************DOR','*****DORCHESTER C',
+                                                      '*DORCHESTER C','***DORCHESTER C'), 'DORCHESTER CO.',
+                       ifelse(COUNTY_AT_AIDS_DX %in% c('*GREENVILLE','GRANVILLE CO.',
+                                                       'GREEN CO.','GREENE CO.'), 'GREENVILLE CO.',
+                        ifelse(COUNTY_AT_AIDS_DX %in% c('*GREENWOOD','*GREENWOOD C'), 'GREENWOOD CO.',
+                         ifelse(COUNTY_AT_AIDS_DX == 'HAMPTON (CITY) CO.', 'HAMPTON CO.',
+                          ifelse(COUNTY_AT_AIDS_DX == '*LANCASTER C', 'LANCASTER CO.',
+                           ifelse(COUNTY_AT_AIDS_DX %in% c('*LEXINGTON C','*LEXINGTON CO.'), 'LEXINGTON CO.',
+                            ifelse(COUNTY_AT_AIDS_DX == 'MARIN CO.', 'MARION CO.',
+                             ifelse(COUNTY_AT_AIDS_DX %in% c('*ORANGEBUR','ORANGE CO.','*ORANGEBURG C'), 'ORANGEBURG CO.',
+                              ifelse(COUNTY_AT_AIDS_DX %in% c('*RICHLAND C','*RICHLAND CO',
+                                                              '*RICHLAND CO.','***********RICHLAND',
+                                                              '**********RICHLAND C'), 'RICHLAND CO.',
+                               ifelse(COUNTY_AT_AIDS_DX == '*SPARTANBURG', 'SPARTANBURG CO.',
+                                ifelse(COUNTY_AT_AIDS_DX == '*SUMTER CO', 'SUMTER CO.',
+                                 ifelse(COUNTY_AT_AIDS_DX == 'WILL CO.', 'WILLIAMSBURG CO.',
+                                  ifelse(COUNTY_AT_AIDS_DX %in% c('ABBEVILLE CO.','AIKEN CO.','ALLENDALE CO.',
+                                                                  'ANDERSON CO.','BAMBERG CO.','BARNWELL CO.',
+                                                                  'BEAUFORT CO.','BERKELEY CO.', 'CALHOUN CO.',
+                                                                  'CHARLESTON CO.','CHEROKEE CO.','CHESTER CO.',
+                                                                  'CHESTERFIELD CO.','CLARENDON CO.','COLLETON CO.',
+                                                                  'DARLINGTON CO.', 'DILLON CO.','DORCHESTER CO.',
+                                                                  'EDGEFIELD CO.','FAIRFIELD CO.','FLORENCE CO.',
+                                                                  'GEORGETOWN CO.','GREENVILLE CO.','GREENWOOD CO.',
+                                                                  'HAMPTON CO.','HORRY CO.','JASPER CO.','KERSHAW CO.',
+                                                                  'LANCASTER CO.','LAURENS CO.','LEE CO.','LEXINGTON CO.',
+                                                                  'MCCORMICK CO.', 'MARION CO.','MARLBORO CO.',
+                                                                  'NEWBERRY CO.','OCONEE CO.','ORANGEBURG CO.',
+                                                                  'PICKENS CO.','RICHLAND CO.','SALUDA CO.','SPARTANBURG CO.',
+                                                                  'SUMTER CO.','UNION CO.','WILLIAMSBURG CO.','YORK CO.'),
+                                         COUNTY_AT_AIDS_DX, 'Others/Unknown'))))))))))))))))))
+    ) %>%
+    
+    # select useful variables
+    select(-c(COUNTY_AT_HIV_DX, COUNTY_AT_AIDS_DX))
+
+# get region using county variables
+region <- c()
+for (i in 1:nrow(df_dhec_cases_cleaned)) {
+    # only use the first word to judge
+    county_abbr <- strsplit(df_dhec_cases_cleaned$county[i], split = ' ')[[1]][1]
+    # Rural
+    if (county_abbr %in% toupper(c('Abbeville','Allendale', 'Bamberg', 'Barnwell', 'Cherokee',
+                                   'Chesterfield', 'Clarendon', 'Colleton', 'Dillon', 'Georgetown', 
+                                   'Greenwood', 'Hampton', 'Lee', 'Marion', 'Marlboro', 'McCormick',
+                                   'Newberry', 'Oconee', 'Orangeburg', 'Williamsburg'))) {
+        region <- c(region, 'Rural')
+    }
+    # Others or Unknown
+    else if (county_abbr == 'Others/Unknown') {
+        region <- c(region, 'Others/Unknown')
+    }
+    # Urban
+    else {
+        region <- c(region, 'Urban')
+    }
+}
+
+# append
+df_dhec_cases_cleaned$region <- region
+
+df_dhec_cases_cleaned <- df_dhec_cases_cleaned %>%
+    dplyr::select(RFA_ID:region)
+```
+
+```{r}
+### UB data
+# df_ub <- read_sas('.\\Data\\li_ub_allpayer0821.sas7bdat')
+# df_ub <- read_sas('C:\\ResearchWork_Yunqing\\Data\\HIV Data_8.26.21\\li_ub_allpayer0821.sas7bdat')
+df_ub <- read_sas('D:\\OneDrive - University of South Carolina\\Research\\Previous\\N3C\\APHA - Non-AIDS related cancer\\SAS code\\Data\\NADC\\li_ub_allpayer0821.sas7bdat')
+
+### UB data cleaning
+df_ub_cleaned <- df_ub %>% 
+  select(RFA_ID, ADMYEAR, ADMMTH, TIME_DXDATE_ADMD, contains("DIAG")) %>%
+  filter(ADMYEAR != 1960) %>%
+  mutate(ADMD_DATE = as.Date(paste(ADMYEAR, ADMMTH, "01", sep = "-"), format = "%Y-%m-%d"))
+
+df_ub9_cleaned = df_ub_cleaned %>%
+  select(-contains("DIAG10"))
+
+df_ub10_cleaned = df_ub_cleaned %>%
+  select(RFA_ID, ADMYEAR, ADMMTH, ADMD_DATE, TIME_DXDATE_ADMD, contains("DIAG10"))
+```
+
+# Cleaning
+
+```{r}
+# ICD 9/10 mapping from CMS
+# df_ICD_mapping = read.table(".\\Data\\2018_I9gem.txt", colClasses = c("character", "character", "NULL"), col.names = c("ICD9", "ICD10", "NULL"))
+# df_ICD_mapping = read.table("C:\\Users\\Yunqing\\OneDrive - University of South Carolina\\Research\\Comorbidity Network\\code\\CMS_ICD10CM_2018\\GEM_ICD9ToICD10_2018.txt", colClasses = c("character", "character", "NULL"), col.names = c("ICD9", "ICD10", "NULL"))
+df_ICD_mapping = read.table("D:\\OneDrive - University of South Carolina\\Research\\Comorbidity Network\\code\\CMS_ICD10CM_2018\\GEM_ICD9ToICD10_2018.txt", colClasses = c("character", "character", "NULL"), col.names = c("ICD9", "ICD10", "NULL"))
+
+# one ICD 9 could map to multiple ICD 10, so keep the first map
+df_ICD_mapping = df_ICD_mapping %>% distinct(`ICD9`, .keep_all = T)
+```
+
+```{r}
+# cohort UB records in long form
+cohort_ub9 = df_ub9_cleaned %>%
+  filter(RFA_ID %in% df_dhec_cases_cleaned$RFA_ID) %>%
+  select(RFA_ID, ADMD_DATE, TIME_DXDATE_ADMD, contains("DIAG")) %>%
+  pivot_longer(cols = contains("DIAG"), names_to = c(), values_to = 'ICD9/10') %>%
+  filter(`ICD9/10` != '')
+
+cohort_ub10 = df_ub10_cleaned %>%
+  filter(RFA_ID %in% df_dhec_cases_cleaned$RFA_ID) %>%
+  select(RFA_ID, ADMD_DATE, TIME_DXDATE_ADMD, contains("DIAG")) %>%
+  pivot_longer(cols = contains("DIAG"), names_to = c(), values_to = 'ICD9/10') %>%
+  filter(`ICD9/10` != '') %>%
+  rename(ICD10 = `ICD9/10`) %>%
+  filter(str_detect(ICD10, "[A-Za-z]")) # delete unreasonable records (ICD 10 has to have alphabets)
+
+# map ICD codes for ICD 9 records
+cohort_ub9 = cohort_ub9 %>% 
+  left_join(df_ICD_mapping, by = c("ICD9/10" = "ICD9")) %>%
+  select(-`ICD9/10`) %>%
+  filter(!is.na(ICD10)) # delete unmapped records
+
+# merge for final mapped records
+cohort_mapped = bind_rows(cohort_ub9, cohort_ub10)
+cohort_mapped = cohort_mapped %>% distinct() # only keep one record for each disease on each day for each patient
+```
+
+```{r}
+cohort_mapped %>% nrow()
+# cohort_mapped %>% distinct() %>% nrow()
+cohort_mapped %>% distinct(RFA_ID) %>% nrow()
+cohort_mapped %>% distinct(RFA_ID, ICD10) %>% nrow()
+```
+
+## For Table 2
+
+```{r}
+cohort_mapped_grouped = cohort_mapped %>%
+  mutate(
+    ICD10_code = case_when(
+      str_detect(ICD10, "^(A|B)") ~ "A00-B99",
+      str_detect(ICD10, "^(C|D[0-4])") ~ "C00-D49",
+      str_detect(ICD10, "^D[5-8]") ~ "D50-D89",
+      str_detect(ICD10, "^E[0-8][0-9]") ~ "E00-E89",
+      str_detect(ICD10, "^F") ~ "F01-F99",
+      str_detect(ICD10, "^G") ~ "G00-G99",
+      str_detect(ICD10, "^H[0-5][0-9]|^H[6-8][0-9]|^H9[0-5]") ~ "H00-H59, H60-H95",
+      str_detect(ICD10, "^I") ~ "I00-I99",
+      str_detect(ICD10, "^J") ~ "J00-J99",
+      str_detect(ICD10, "^K[0-8]|^K9[0-5]") ~ "K00-K95",
+      str_detect(ICD10, "^L") ~ "L00-L99",
+      str_detect(ICD10, "^M") ~ "M00-M99",
+      str_detect(ICD10, "^N") ~ "N00-N99",
+      str_detect(ICD10, "^O|^P|^Q") ~ "O00-O9A, P00-P96, Q00-Q99",
+      str_detect(ICD10, "^R") ~ "R00-R99",
+      str_detect(ICD10, "^(S|T)|^(V|W|X|Y)") ~ "S00-T88, V00-Y99",
+      str_detect(ICD10, "^Z") ~ "Z00-Z99",
+      TRUE ~ NA_character_
+    ),
+    type_of_disorders = case_when(
+      str_detect(ICD10, "^(A|B)") ~ "Infection",
+      str_detect(ICD10, "^(C|D[0-4])") ~ "Neoplasm",
+      str_detect(ICD10, "^D[5-8]") ~ "Blood and immune system disorders",
+      str_detect(ICD10, "^E[0-8][0-9]") ~ "Endocrine, nutritional & metabolic disorders",
+      str_detect(ICD10, "^F") ~ "Mental & behavioral disorders",
+      str_detect(ICD10, "^G") ~ "Nervous system disorders",
+      str_detect(ICD10, "^H[0-5][0-9]|^H[6-8][0-9]|^H9[0-5]") ~ "Disorders of eye, adnexa, ear & mastoid",
+      str_detect(ICD10, "^I") ~ "Circulatory system disorders",
+      str_detect(ICD10, "^J") ~ "Respiratory system disorders",
+      str_detect(ICD10, "^K[0-8]|^K9[0-5]") ~ "Digestive system disorders",
+      str_detect(ICD10, "^L") ~ "Disorders of skin & subcutaneous tissue",
+      str_detect(ICD10, "^M") ~ "Musculoskeletal system disorders",
+      str_detect(ICD10, "^N") ~ "Genitourinary system disorders",
+      str_detect(ICD10, "^O|^P|^Q") ~ "Perinatal, congenital & pregnancy related disorders",
+      str_detect(ICD10, "^R") ~ "Abnormal clinical &laboratory findings",
+      str_detect(ICD10, "^(S|T)|^(V|W|X|Y)") ~ "Injury, poisoning external cause",
+      str_detect(ICD10, "^Z") ~ "Factors influencing health status and contact with health services",
+      TRUE ~ NA_character_
+    )
+  )
+
+# cohort_mapped_grouped %>% filter(is.na(disease_cluster_code)) # we can see that U070/U071 (COVID related) and some error records are not labeled with group
+
+cohort_mapped_grouped = cohort_mapped_grouped %>% filter(!is.na(ICD10_code)) # we can delete them for now
+cohort_mapped_grouped
+```
+
+```{r}
+cohort_mapped_grouped %>% distinct(RFA_ID, ICD10) %>% nrow()
+cohort_mapped_grouped$ADMD_DATE %>% range
+```
+
+## For Table 3
+
+```{r}
+cohort_mapped_grouped2 = cohort_mapped %>%
+  mutate(
+    ICD10_code = case_when(
+      str_detect(ICD10, "^A1[5-9]") ~ "A15-A19",
+      str_detect(ICD10, "^A5[1-3]") ~ "A51-A53",
+      str_detect(ICD10, "^A5[4-9]|^A6[3-4]") ~ "A54-A59, A63-A64",
+      str_detect(ICD10, "^A60|^B00") ~ "A60, B00",
+      str_detect(ICD10, "^B16|^B170|^B180|^B181|^B191") ~ "B16, B17.0 B18.0, B18.1, B19.1",
+      str_detect(ICD10, "^B171|^B182|^B192") ~ "B17.1, B18.2, B19.2",
+      str_detect(ICD10, "^B35") ~ "B35",
+      str_detect(ICD10, "^B37") ~ "B37",
+      str_detect(ICD10, "^D5[0-9]|^D6[0-4]") ~ "D50-D64",
+      str_detect(ICD10, "^E0[8-9]|^E1[0-3]") ~ "E08-E13",
+      str_detect(ICD10, "^E66") ~ "E66",
+      str_detect(ICD10, "^E78") ~ "E78",
+      str_detect(ICD10, "^F10") ~ "F10",
+      str_detect(ICD10, "^F14") ~ "F14",
+      str_detect(ICD10, "^F17") ~ "F17",
+      str_detect(ICD10, "^F18") ~ "F18",
+      str_detect(ICD10, "^F31") ~ "F31",
+      str_detect(ICD10, "^F3[2-3]") ~ "F32-F33",
+      str_detect(ICD10, "^F41") ~ "F41",
+      str_detect(ICD10, "^G47") ~ "G47",
+      str_detect(ICD10, "^G60") ~ "G60",
+      str_detect(ICD10, "^I1[0-6]") ~ "I10-I16",
+      str_detect(ICD10, "^J3[0-1]") ~ "J30-J31",
+      str_detect(ICD10, "^J45") ~ "J45",
+      str_detect(ICD10, "^J44") ~ "J44",
+      str_detect(ICD10, "^K21") ~ "K21",
+      str_detect(ICD10, "^M2[0-5]") ~ "M20-M25",
+      str_detect(ICD10, "^M54") ~ "M54",
+      str_detect(ICD10, "^N18") ~ "N18",
+      str_detect(ICD10, "^N52") ~ "N52",
+      str_detect(ICD10, "^N76") ~ "N76",
+      TRUE ~ NA_character_
+    ),
+    comorbidities = case_when(
+      str_detect(ICD10, "^A1[5-9]") ~ "Tuberculosis",
+      str_detect(ICD10, "^A5[1-3]") ~ "Syphilis",
+      str_detect(ICD10, "^A5[4-9]|^A6[3-4]") ~ "Other STD",
+      str_detect(ICD10, "^A60|^B00") ~ "Herpesviral [herpes simplex] infections",
+      str_detect(ICD10, "^B16|^B170|^B180|^B181|^B191") ~ "Hepatitis B",
+      str_detect(ICD10, "^B171|^B182|^B192") ~ "Hepatitis C",
+      str_detect(ICD10, "^B35") ~ "Dermatophytosis",
+      str_detect(ICD10, "^B37") ~ "Candidiasis",
+      str_detect(ICD10, "^D5[0-9]|^D6[0-4]") ~ "Anemias and related disorders",
+      str_detect(ICD10, "^E0[8-9]|^E1[0-3]") ~ "Diabetes mellitus",
+      str_detect(ICD10, "^E66") ~ "Overweight/Obesity",
+      str_detect(ICD10, "^E78") ~ "Dyslipidemia",
+      str_detect(ICD10, "^F10") ~ "Alcohol related disorders",
+      str_detect(ICD10, "^F14") ~ "Cocaine related disorders",
+      str_detect(ICD10, "^F17") ~ "Nicotine dependence",
+      str_detect(ICD10, "^F18") ~ "Other Substance",
+      str_detect(ICD10, "^F31") ~ "Bipolar disorder",
+      str_detect(ICD10, "^F3[2-3]") ~ "Major depressive disorder",
+      str_detect(ICD10, "^F41") ~ "Anxiety disorders",
+      str_detect(ICD10, "^G47") ~ "Sleep disorders",
+      str_detect(ICD10, "^G60") ~ "Hereditary and idiopathic neuropathy",
+      str_detect(ICD10, "^I1[0-6]") ~ "Hypertensive Disease",
+      str_detect(ICD10, "^J3[0-1]") ~ "Allergic/Chronic rhinitis, nasopharyngitis and pharyngitis",
+      str_detect(ICD10, "^J45") ~ "Chronic Obstructive Pulmonary Disease",
+      str_detect(ICD10, "^J44") ~ "Asthma",
+      str_detect(ICD10, "^K21") ~ "Gastro-esophageal reflux disease",
+      str_detect(ICD10, "^M2[0-5]") ~ "Other Joint Disorders",
+      str_detect(ICD10, "^M54") ~ "Dorsalgia/ Back Pain",
+      str_detect(ICD10, "^N18") ~ "Chronic Kidney Disease",
+      str_detect(ICD10, "^N52") ~ "Male erectile dysfunction",
+      str_detect(ICD10, "^N76") ~ "Inflammation of vagina and vulva",
+      TRUE ~ NA_character_
+    ),
+    organ_system = case_when(
+      comorbidities %in% c("Tuberculosis", "Syphilis", "Other STD", "Herpesviral [herpes simplex] infections",
+                           "Hepatitis B", "Hepatitis C", "Dermatophytosis", "Candidiasis") ~ "Infection",
+      comorbidities %in% c("Anemias and related disorders") ~ "Anemia",
+      comorbidities %in% c("Diabetes mellitus", "Overweight/Obesity", "Dyslipidemia") ~ "Endocrine/Metabolic",
+      comorbidities %in% c("Alcohol related disorders", "Cocaine related disorders",
+                           "Nicotine dependence", "Other Substance") ~ "Substance use",
+      comorbidities %in% c("Bipolar disorder", "Major depressive disorder", "Anxiety disorders") ~ "Mental Health",
+      comorbidities %in% c("Sleep disorders", "Hereditary and idiopathic neuropathy") ~ "Nervous system",
+      comorbidities %in% c("Hypertensive Disease") ~ "Cardiovascular",
+      comorbidities %in% c("Allergic/Chronic rhinitis, nasopharyngitis and pharyngitis",
+                           "Chronic Obstructive Pulmonary Disease", "Asthma") ~ "Respiratory",
+      comorbidities %in% c("Gastro-esophageal reflux disease") ~ "Gastro-intestinal",
+      comorbidities %in% c("Other Joint Disorders", "Dorsalgia/ Back Pain") ~ "Musculoskeletal",
+      comorbidities %in% c("Chronic Kidney Disease", "Male erectile dysfunction", "Inflammation of vagina and vulva") ~ "Urogenital",
+      TRUE ~ NA_character_
+    )
+  )
+
+# cohort_mapped_grouped2 %>% filter(is.na(comorbidities)) # we can see that U070/U071 (COVID related) and some error records are not labeled with group
+
+cohort_mapped_grouped2 = cohort_mapped_grouped2 %>% filter(!is.na(comorbidities)) # we can delete them for now
+cohort_mapped_grouped2
+```
+
+```{r}
+cohort_mapped_grouped2 %>% distinct(RFA_ID, ICD10) %>% nrow()
+```
+
+# Results
+
+## Demographics (Table 1)
+
+```{r}
+temp_age <- df_dhec_cases_cleaned %>%
+    filter(RFA_ID %in% unique(cohort_mapped_grouped$RFA_ID)) %>%
+    distinct() %>%
+  dplyr::select(age)
+temp_age$age %>% mean()
+temp_age$age %>% sd()
+```
+
+```{r}
+# Demographics
+df_dhec_cases_cleaned %>%
+    filter(RFA_ID %in% unique(cohort_mapped_grouped$RFA_ID)) %>%
+    distinct() %>%
+    # filter(dx_yr >= 2005) %>%
+    dplyr::select(age, agegp, sex, race, risk, region) %>%
+    tbl_summary(digits = list(all_categorical() ~ c(0, 1)))
+```
+
+## Counts, Percentages (Table 2) and Network Plots (Figure 1)
+
+### Table 2 (all time range)
+
+Table 2 & 3 in Ahemed et.al (2022) article: "The ICD-10 corresponding to the diagnosis are listed", i.e., count of patients with the diagnosis, and its rate relative to the cohort size. The count for different diseases here are not mutually exclusive.
+
+Table 2 is generated at higher cluster level, where we only have 22 groups (determined by the content table of chapters inside the CMS Tabular List document):
+
+```{r}
+cohort_mapped_grouped <- cohort_mapped_grouped %>%
+  filter(TIME_DXDATE_ADMD >= 0, ADMD_DATE >= as.Date("2005-01-01"))
+
+(N = length(unique(cohort_mapped_grouped$RFA_ID)))
+
+Table2 <- cohort_mapped_grouped %>%
+  filter(TIME_DXDATE_ADMD >= 0) %>%
+  group_by(ICD10_code) %>%
+  summarise(n = length(unique(RFA_ID)),
+            `%` = round(n/N*100, 2)) %>%
+  left_join(., cohort_mapped_grouped %>% distinct(type_of_disorders, ICD10_code), by = "ICD10_code") %>%
+  dplyr::select(type_of_disorders, ICD10_code, n, `%`)
+Table2
+```
+
+### Figure 1 (all time range)
+
+```{r}
+n_diseases <- cohort_mapped_grouped %>%
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+n_diseases
+```
+
+```{r}
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+dim(adj_matrix)
+```
+
+```{r}
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+adj_matrix %>% dim()
+```
+
+```{r}
+graph1 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph1 <- set_vertex_attr(graph1, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+vertex_attr(graph1)
+edge_attr(graph1)
+```
+
+```{r, fig.width=10, fig.height=8}
+set.seed(1)
+layout <- layout_with_dh(graph1)
+layout <- norm_coords(layout, ymin=-1, ymax=1, xmin=-1, xmax=1)
+
+jpeg("Figure 1_all time range.jpg", width = 5000, height = 4000, res = 400)
+plot(graph1,
+     layout = layout*1.5,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = c(0, -2, 0, 0, 0,
+                           0, 0, 0, 0, 0,
+                           0, 0, 0, 0, 0,
+                           0, 0)+1, 
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = '#999999',
+     # edge.width = sqrt(E(graph1)$weight)/40,
+     edge.width = scales::rescale(E(graph1)$weight, to = c(0.5, 3.5)),
+     # edge.width = sqrt(vec)/40,
+     edge.curved = 0,
+     vertex.label.color = "black",
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC between 2005/01/01 and 2020/12/31')
+dev.off()
+```
+
+```{r}
+# degree(graph1, mode = "all")
+# betweenness(graph1, directed = FALSE)
+eigen_centrality(graph1)$vector %>% sort(decreasing = T)
+closeness(graph1, mode = "all") %>% sort()
+harmonic_centrality(graph1) %>% sort(decreasing = T)
+```
+
+### Figure 1 (age-stratified)
+
+```{r}
+# calculate age at ADMD_DATE
+cohort_mapped_grouped_age_new_gp <- cohort_mapped_grouped %>%
+  left_join(., df_dhec_cases_cleaned %>% dplyr::select(RFA_ID, age), by = "RFA_ID") %>%
+  mutate(age_new = floor(age + TIME_DXDATE_ADMD/365.25),
+         age_new_gp = cut(age_new, breaks = c(0, 30, 40, 50, 60, 150), include.lowest = T,
+                    labels = c('[18,30)','[30,40)','[40,50)','[50,60)','[60,.)'))) %>%
+  dplyr::select(-age, -age_new)
+cohort_mapped_grouped_age_new_gp
+```
+
+```{r}
+n_diseases <- cohort_mapped_grouped_age_new_gp %>% #
+  filter(age_new_gp == "[18,30)") %>% # [18,30) [30,40) [40,50) [50,60)  [60,.) 
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+# n_diseases
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+# dim(adj_matrix)
+```
+
+```{r}
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+# adj_matrix %>% dim()
+freq_colnames_order <- colnames(freq)
+```
+
+```{r}
+graph18_30 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph18_30 <- set_vertex_attr(graph18_30, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+# vertex_attr(graph1)
+# edge_attr(graph1)
+```
+
+```{r}
+n_diseases <- cohort_mapped_grouped_age_new_gp %>% #
+  filter(age_new_gp == "[30,40)") %>% # [18,30) [30,40) [40,50) [50,60)  [60,.) 
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+# n_diseases
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+# dim(adj_matrix)
+```
+
+```{r}
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+# adj_matrix %>% dim()
+```
+
+```{r}
+graph30_40 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph30_40 <- set_vertex_attr(graph30_40, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+# vertex_attr(graph1)
+# edge_attr(graph1)
+```
+
+```{r}
+n_diseases <- cohort_mapped_grouped_age_new_gp %>% #
+  filter(age_new_gp == "[40,50)") %>% # [18,30) [30,40) [40,50) [50,60)  [60,.) 
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+# n_diseases
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+# dim(adj_matrix)
+```
+
+```{r}
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+# adj_matrix %>% dim()
+```
+
+```{r}
+graph40_50 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph40_50 <- set_vertex_attr(graph40_50, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+# vertex_attr(graph1)
+# edge_attr(graph1)
+```
+
+```{r}
+n_diseases <- cohort_mapped_grouped_age_new_gp %>% #
+  filter(age_new_gp == "[50,60)") %>% # [18,30) [30,40) [40,50) [50,60)  [60,.) 
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+# n_diseases
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+# dim(adj_matrix)
+```
+
+```{r}
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+# adj_matrix %>% dim()
+```
+
+```{r}
+graph50_60 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph50_60 <- set_vertex_attr(graph50_60, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+# vertex_attr(graph1)
+# edge_attr(graph1)
+```
+
+```{r}
+n_diseases <- cohort_mapped_grouped_age_new_gp %>% #
+  filter(age_new_gp == "[60,.)") %>% # [18,30) [30,40) [40,50) [50,60)  [60,.) 
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+# n_diseases
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+# dim(adj_matrix)
+```
+
+```{r}
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+# adj_matrix %>% dim()
+```
+
+```{r}
+graph60_ <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph60_ <- set_vertex_attr(graph60_, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+# vertex_attr(graph1)
+# edge_attr(graph1)
+```
+
+```{r}
+# Generate a layout for the first graph
+set.seed(1)
+layout_age <- layout_with_dh(graph18_30)
+layout_age <- norm_coords(layout_age, ymin=-1, ymax=1, xmin=-1, xmax=1)
+
+# Map the layout to the node IDs
+node_positions <- data.frame(name = V(graph18_30)$name, x = layout_age[,1], y = layout_age[,2])
+
+# Function to apply fixed positions to a graph based on node IDs
+apply_fixed_layout <- function(graph, node_positions) {
+    layout <- matrix(NA, nrow = vcount(graph), ncol = 2)
+    for (i in 1:vcount(graph)) {
+        node_name <- V(graph)$name[i]
+        pos <- node_positions[node_positions$name == node_name, c("x", "y")]
+        if (nrow(pos) == 1) {
+            layout[i,] <- as.numeric(pos)
+        } else {
+            stop(paste("Node", node_name, "is not found in node_positions."))
+        }
+    }
+    return(layout)
+}
+
+# Apply the fixed layout to both graphs
+layout_fixed_18_30 <- apply_fixed_layout(graph18_30, node_positions)
+layout_fixed_30_40 <- apply_fixed_layout(graph30_40, node_positions)
+layout_fixed_40_50 <- apply_fixed_layout(graph40_50, node_positions)
+layout_fixed_50_60 <- apply_fixed_layout(graph50_60, node_positions)
+layout_fixed_60_ <- apply_fixed_layout(graph60_, node_positions)
+```
+
+```{r}
+percentage <- 0.25  # 25% 的阈值
+
+# 计算边的颜色（使用标准化权重）
+get_edge_colors <- function(graph1, graph2) {
+    edge_colors <- rep("#999999", ecount(graph1))  # 默认灰色
+
+    # 计算标准化权重（percentage weight）
+    total_weight1 <- sum(E(graph1)$weight)  # graph1 总权重
+    total_weight2 <- sum(E(graph2)$weight)  # graph2 总权重
+
+    for (i in 1:ecount(graph1)) {
+        edge_ends <- ends(graph1, E(graph1)[i])
+        v1 <- edge_ends[1]
+        v2 <- edge_ends[2]
+
+        # 查找 graph2 中是否有相同的边（无向图考虑双向）
+        matching_edge <- which((ends(graph2, E(graph2))[,1] == v1 & ends(graph2, E(graph2))[,2] == v2) |
+                               (ends(graph2, E(graph2))[,1] == v2 & ends(graph2, E(graph2))[,2] == v1))
+
+        if (length(matching_edge) == 1) {
+            # 计算当前图的标准化权重
+            weight1 <- E(graph1)[i]$weight / total_weight1
+            weight2 <- E(graph2)[matching_edge]$weight / total_weight2
+            percentage_change <- (weight2 - weight1) / weight1  # 计算百分比变化
+
+            if (percentage_change > percentage) {
+                edge_colors[i] <- "red"  # 增长 > 25%
+            } else if (percentage_change < -percentage) {
+                edge_colors[i] <- "green"  # 下降 > 25%
+            }
+        }
+    }
+
+    return(edge_colors)
+}
+
+# 计算不同时间段的边颜色变化
+edge_colors_18_30_vs_30_40 <- get_edge_colors(graph18_30, graph30_40)
+edge_colors_30_40_vs_40_50 <- get_edge_colors(graph30_40, graph40_50)
+edge_colors_40_50_vs_50_60 <- get_edge_colors(graph40_50, graph50_60)
+edge_colors_50_60_vs_60_   <- get_edge_colors(graph50_60, graph60_)
+```
+
+
+```{r, fig.width=10, fig.height=8}
+edge.width_to <- c(0.5, 3.5)
+
+vertex.label.dist.fun <- function(graph) {
+    where <- which(V(graph)$name == "Nervous system disorders")
+    vertex.label.dist_vec <- c(1, 1, 1, 1, 1,
+                               1, 1, 1, 1, 1,
+                               1, 1, 1, 1, 1,
+                               1, 1)
+    vertex.label.dist_vec[where] <- -1
+    return(vertex.label.dist_vec)
+}
+```
+
+```{r, fig.width=10, fig.height=8}
+# Plot graphs with the corresponding edge colors
+jpeg("Figure 1_18_30.jpg", width = 5000, height = 4000, res = 400)
+plot(graph18_30,
+     layout = layout_fixed_18_30,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph18_30),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = '#999999',
+     edge.width = scales::rescale(E(graph18_30)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC aged 18-30 years')
+dev.off()
+
+jpeg("Figure 1_30_40.jpg", width = 5000, height = 4000, res = 400)
+plot(graph30_40,
+     layout = layout_fixed_30_40,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph30_40),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_18_30_vs_30_40,
+     edge.width = scales::rescale(E(graph30_40)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC aged 30-40 years')
+dev.off()
+
+jpeg("Figure 1_40_50.jpg", width = 5000, height = 4000, res = 400)
+plot(graph40_50,
+     layout = layout_fixed_40_50,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph40_50),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_30_40_vs_40_50,
+     edge.width = scales::rescale(E(graph40_50)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC aged 40-50 years')
+dev.off()
+
+jpeg("Figure 1_50_60.jpg", width = 5000, height = 4000, res = 400)
+plot(graph50_60,
+     layout = layout_fixed_50_60,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph50_60),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_40_50_vs_50_60, 
+     edge.width = scales::rescale(E(graph50_60)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC aged 50-60 years')
+dev.off()
+
+jpeg("Figure 1_60_.jpg", width = 5000, height = 4000, res = 400)
+plot(graph60_,
+     layout = layout_fixed_60_,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph60_),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_50_60_vs_60_, 
+     edge.width = scales::rescale(E(graph60_)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC aged over 60 years')
+dev.off()
+```
+
+```{r}
+# [18,30) [30,40) [40,50) [50,60)  [60,.) 
+
+temp_eigen_overall <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigenoverall = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_close_overall <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                               closenessoverall = closeness(graph1) %>% sort())
+
+temp_eigen_18_30 <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigen18_30 = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_close_18_30 <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                               closeness18_30 = closeness(graph1) %>% sort())
+
+temp_eigen_30_40 <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigen30_40 = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_close_30_40 <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                               closeness30_40 = closeness(graph1) %>% sort())
+
+temp_eigen_40_50 <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigen40_50 = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_close_40_50 <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                               closeness40_50 = closeness(graph1) %>% sort())
+
+temp_eigen_50_60 <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigen50_60 = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_close_50_60 <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                               closeness50_60 = closeness(graph1) %>% sort())
+
+temp_eigen_60_ <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigen60_ = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_close_60_ <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                               closeness60_ = closeness(graph1) %>% sort())
+
+
+eigen_centrality <- temp_eigen_overall %>%
+  left_join(., temp_eigen_18_30, by = "factors") %>%
+  left_join(., temp_eigen_30_40, by = "factors") %>%
+  left_join(., temp_eigen_40_50, by = "factors") %>%
+  left_join(., temp_eigen_50_60, by = "factors") %>%
+  left_join(., temp_eigen_60_, by = "factors")
+eigen_centrality
+
+close_centrality <- temp_close_overall %>%
+  left_join(., temp_close_18_30, by = "factors") %>%
+  left_join(., temp_close_30_40, by = "factors") %>%
+  left_join(., temp_close_40_50, by = "factors") %>%
+  left_join(., temp_close_50_60, by = "factors") %>%
+  left_join(., temp_close_60_, by = "factors")
+close_centrality
+```
+
+### Table 2 (age-stratified)
+
+```{r}
+Table2_age <- cohort_mapped_grouped_age_new_gp %>%
+    group_by(age_new_gp, ICD10_code) %>%
+    summarise(n = length(unique(RFA_ID))) %>%
+    pivot_wider(names_from = age_new_gp, values_from = n) %>%
+    left_join(., Table2 %>% dplyr::select(ICD10_code, n), by = "ICD10_code") %>%
+    mutate(`%1830` = round(`[18,30)` / n * 100, 1),
+           `%3040` = round(`[30,40)` / n * 100, 1),
+           `%4050` = round(`[40,50)` / n * 100, 1),
+           `%5060` = round(`[50,60)` / n * 100, 1),
+           `%60_` = round(`[60,.)` / n * 100, 1)) %>%
+  left_join(., cohort_mapped_grouped %>% distinct(type_of_disorders, ICD10_code), by = "ICD10_code") %>%
+  dplyr::select(type_of_disorders, ICD10_code:`[60,.)`, `%1830`:`%60_`)
+Table2_age
+```
+
+```{r}
+Table2 %>%
+  left_join(., Table2_age, by = c("type_of_disorders", "ICD10_code")) %>%
+  mutate(n_arrange = n) %>%
+  mutate_at(vars(`%`, `%1830`:`%60_`), ~ sprintf("%.1f", .)) %>%
+  mutate_at(vars(n, `[18,30)`:`[60,.)`), ~ formatC(., big.mark = ",", format = "f", digits = 0)) %>%
+  mutate(`18-30` = paste0(`[18,30)`, " (", `%1830`, "%)"),
+         `30-40` = paste0(`[30,40)`, " (", `%3040`, "%)"),
+         `40-50` = paste0(`[40,50)`, " (", `%4050`, "%)"),
+         `50-60` = paste0(`[50,60)`, " (", `%5060`, "%)"),
+         `Over 60` = paste0(`[60,.)`, " (", `%60_`, "%)"),
+         Overall = paste0(n, " (", `%`, "%)")) %>%
+  arrange(desc(n_arrange)) %>%
+  dplyr::select(type_of_disorders, ICD10_code, Overall, `18-30`:`Over 60`) %>% View()
+```
+
+### Cumulative sum of PWH and death
+
+```{r}
+temp1 <- df_dhec_cases_cleaned %>%
+    distinct(RFA_ID, .keep_all = TRUE) %>% 
+    group_by(d_yr) %>% 
+    summarize(n_death = n()) %>%
+    mutate(cumsum_death = cumsum(n_death)) %>%
+    filter(d_yr >= 2004) %>%
+    rename(year = d_yr)
+
+temp2 <- df_dhec_cases_cleaned %>%
+    distinct(RFA_ID, .keep_all = TRUE) %>% 
+    group_by(dx_yr) %>% 
+    summarize(n_all = n()) %>%
+    mutate(cumsum_all = cumsum(n_all)) %>%
+    filter(dx_yr >= 2004) %>%
+    rename(year = dx_yr)
+
+cumsum_death_all <- temp1 %>% left_join(., temp2, by = "year") %>%
+    mutate(N = cumsum_all - cumsum_death)
+cumsum_death_all
+```
+
+### Table 2 (2006 to 2020 by 3 years)
+
+```{r}
+Table2_3yr <- cohort_mapped_grouped %>%
+    filter(TIME_DXDATE_ADMD >= 0,
+           ADMD_DATE >= as.Date("2005-12-31")) %>%
+    mutate(ADMD_DATE_GP = cut(ADMD_DATE, breaks = as.Date(c("2005-12-31", "2008-12-31", "2011-12-31", "2014-12-31", "2017-12-31", "2020-12-31")),
+                              labels = c("2006-2008", "2009-2011", "2012-2014", "2015-2017", "2018-2020"))) %>%
+    group_by(ADMD_DATE_GP, ICD10_code) %>%
+    summarise(n = length(unique(RFA_ID))) %>%
+    pivot_wider(names_from = ADMD_DATE_GP, values_from = n) %>%
+    mutate(`%_2006-2008` = round(`2006-2008` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2008, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2005, "cumsum_death"])) * 100, 1),
+           `%_2009-2011` = round(`2009-2011` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2011, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2008, "cumsum_death"])) * 100, 1),
+           `%_2012-2014` = round(`2012-2014` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2014, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2011, "cumsum_death"])) * 100, 1),
+           `%_2015-2017` = round(`2015-2017` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2017, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2014, "cumsum_death"])) * 100, 1),
+           `%_2018-2020` = round(`2018-2020` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2020, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2017, "cumsum_death"])) * 100, 1)) %>%
+  left_join(., cohort_mapped_grouped %>% distinct(type_of_disorders, ICD10_code), by = "ICD10_code") %>%
+  dplyr::select(type_of_disorders, ICD10_code:`%_2018-2020`)
+Table2_3yr
+```
+
+```{r}
+Table2 %>%
+  left_join(., Table2_3yr, by = c("type_of_disorders", "ICD10_code")) %>%
+  mutate(n_arrange = n) %>%
+  mutate_at(vars(`%`, `%_2006-2008`:`%_2018-2020`), ~ sprintf("%.1f", .)) %>%
+  mutate_at(vars(n, `2006-2008`:`2018-2020`), ~ formatC(., big.mark = ",", format = "f", digits = 0)) %>%
+  mutate(`2006-2008` = paste0(`2006-2008`, " (", `%_2006-2008`, "%)"),
+         `2009-2011` = paste0(`2009-2011`, " (", `%_2009-2011`, "%)"),
+         `2012-2014` = paste0(`2012-2014`, " (", `%_2012-2014`, "%)"),
+         `2015-2017` = paste0(`2015-2017`, " (", `%_2015-2017`, "%)"),
+         `2018-2020` = paste0(`2018-2020`, " (", `%_2018-2020`, "%)"),
+         overall = paste0(n, " (", `%`, "%)")) %>%
+  arrange(desc(n_arrange)) %>%
+  dplyr::select(type_of_disorders, ICD10_code, overall, `2006-2008`:`2018-2020`) %>% View()
+```
+
+### Figure 2 (2006 to 2020 by 3 years)
+
+```{r}
+cohort_2006_2020_3 <- cohort_mapped_grouped %>%
+    filter(TIME_DXDATE_ADMD >= 0,
+           ADMD_DATE >= as.Date("2005-12-31")) %>%
+    mutate(ADMD_DATE_GP = cut(ADMD_DATE, breaks = as.Date(c("2005-12-31", "2008-12-31", "2011-12-31", "2014-12-31", "2017-12-31", "2020-12-31")),
+                              labels = c("2006-2008", "2009-2011", "2012-2014", "2015-2017", "2018-2020")))
+```
+
+```{r}
+n_diseases <- cohort_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2006-2008") %>%
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+freq_colnames_order <- colnames(freq)
+
+graph2006_2008 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2006_2008 <- set_vertex_attr(graph2006_2008, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+```
+
+```{r}
+n_diseases <- cohort_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2009-2011") %>%
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% dplyr::select(all_of(freq_colnames_order)) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+
+graph2009_2011 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2009_2011 <- set_vertex_attr(graph2009_2011, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+```
+
+```{r}
+n_diseases <- cohort_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2012-2014") %>%
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% dplyr::select(all_of(freq_colnames_order)) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+
+graph2012_2014 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2012_2014 <- set_vertex_attr(graph2012_2014, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+```
+
+```{r}
+n_diseases <- cohort_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2015-2017") %>%
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% dplyr::select(all_of(freq_colnames_order)) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+
+graph2015_2017 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2015_2017 <- set_vertex_attr(graph2015_2017, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+```
+
+```{r}
+n_diseases <- cohort_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2018-2020") %>%
+  group_by(RFA_ID, type_of_disorders) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = type_of_disorders, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% dplyr::select(all_of(freq_colnames_order)) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+
+graph2018_2020 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2018_2020 <- set_vertex_attr(graph2018_2020, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+```
+
+```{r}
+# Generate a layout for the first graph
+set.seed(1)
+layout_3 <- layout_with_dh(graph2006_2008)
+layout_3 <- norm_coords(layout_3, ymin=-1, ymax=1, xmin=-1, xmax=1)
+
+# Map the layout to the node IDs
+node_positions <- data.frame(name = V(graph2006_2008)$name, x = layout_3[,1], y = layout_3[,2])
+
+# Function to apply fixed positions to a graph based on node IDs
+apply_fixed_layout <- function(graph, node_positions) {
+  layout <- matrix(NA, nrow = vcount(graph), ncol = 2)
+  for (i in 1:vcount(graph)) {
+    node_name <- V(graph)$name[i]
+    pos <- node_positions[node_positions$name == node_name, c("x", "y")]
+    if (nrow(pos) == 1) {
+      layout[i,] <- as.numeric(pos)
+    } else {
+      stop(paste("Node", node_name, "is not found in node_positions."))
+    }
+  }
+  return(layout)
+}
+
+# Apply the fixed layout to both graphs
+layout_fixed_2006_2008 <- apply_fixed_layout(graph2006_2008, node_positions)
+layout_fixed_2009_2011 <- apply_fixed_layout(graph2009_2011, node_positions)
+layout_fixed_2012_2014 <- apply_fixed_layout(graph2012_2014, node_positions)
+layout_fixed_2015_2017 <- apply_fixed_layout(graph2015_2017, node_positions)
+layout_fixed_2018_2020 <- apply_fixed_layout(graph2018_2020, node_positions)
+```
+
+```{r, fig.width=10, fig.height=8}
+percentage <- 0.25
+
+# Function to calculate edge color based on percentage change
+get_edge_colors <- function(graph1, graph2) {
+  edge_colors <- rep("#999999", ecount(graph1))  # Default color is grey
+  
+  for (i in 1:ecount(graph1)) {
+    edge_ends <- ends(graph1, E(graph1)[i])
+    # Extract the start and end vertices
+    v1 <- edge_ends[1]
+    v2 <- edge_ends[2]
+    
+    # Check if the same edge exists in graph2
+    matching_edge <- which(ends(graph2, E(graph2))[,1] == v1 & ends(graph2, E(graph2))[,2] == v2)
+    
+    if (length(matching_edge) == 1) {
+      weight1 <- E(graph1)[i]$weight
+      weight2 <- E(graph2)[matching_edge]$weight
+      percentage_change <- (weight2 - weight1) / weight1
+      
+      if (percentage_change > percentage) {
+        edge_colors[i] <- "red"
+      } else if (percentage_change < -percentage) {
+        edge_colors[i] <- "green"
+      }
+    }
+  }
+  
+  return(edge_colors)
+}
+
+# Apply this function to calculate edge colors for each consecutive period
+edge_colors_2006_2008_vs_2009_2011 <- get_edge_colors(graph2006_2008, graph2009_2011)
+edge_colors_2009_2011_vs_2012_2014 <- get_edge_colors(graph2009_2011, graph2012_2014)
+edge_colors_2012_2014_vs_2015_2017 <- get_edge_colors(graph2012_2014, graph2015_2017)
+edge_colors_2015_2017_vs_2018_2020 <- get_edge_colors(graph2015_2017, graph2018_2020)
+```
+
+```{r, fig.width=10, fig.height=8}
+edge.width_to <- c(0.5, 3.5)
+
+vertex.label.dist.fun <- function(graph) {
+  where <- which(V(graph)$name == "Nervous system disorders")
+  vertex.label.dist_vec <- c(1, 1, 1, 1, 1,
+                             1, 1, 1, 1, 1,
+                             1, 1, 1, 1, 1,
+                             1, 1)
+  vertex.label.dist_vec[where] <- -1
+  return(vertex.label.dist_vec)
+}
+```
+
+```{r, fig.width=10, fig.height=8}
+# Plot graphs with the corresponding edge colors
+jpeg("Figure 1_2006-2008.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2006_2008,
+     layout = layout_fixed_2006_2008,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph2006_2008),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = '#999999',
+     edge.width = scales::rescale(E(graph2006_2008)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC from 2006/01/01 to 2008/12/31')
+dev.off()
+
+jpeg("Figure 1_2009_2011.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2009_2011,
+     layout = layout_fixed_2009_2011,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph2009_2011),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_2006_2008_vs_2009_2011,
+     edge.width = scales::rescale(E(graph2009_2011)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC from 2009/01/01 to 2011/12/31')
+dev.off()
+
+jpeg("Figure 1_2012_2014.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2012_2014,
+     layout = layout_fixed_2012_2014,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph2012_2014),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_2009_2011_vs_2012_2014,
+     edge.width = scales::rescale(E(graph2012_2014)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC from 2012/01/01 to 2014/12/31')
+dev.off()
+
+jpeg("Figure 1_2015_2017.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2015_2017,
+     layout = layout_fixed_2015_2017,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph2015_2017),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_2012_2014_vs_2015_2017, 
+     edge.width = scales::rescale(E(graph2015_2017)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC from 2015/01/01 to 2017/12/31')
+dev.off()
+
+jpeg("Figure 1_2018_2020.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2018_2020,
+     layout = layout_fixed_2018_2020,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = vertex.label.dist.fun(graph2018_2020),
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = 'tomato',
+     vertex.frame.color = 'black',
+     edge.color = edge_colors_2015_2017_vs_2018_2020, 
+     edge.width = scales::rescale(E(graph2018_2020)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of system-based conditions\namong PWH in SC from 2018/01/01 to 2020/12/31')
+dev.off()
+```
+
+```{r}
+temp_df_graph1 <- data.frame(factors = names(eigen_centrality(graph1)$vector %>% sort(decreasing = T)),
+                             eigen2006_2020 = eigen_centrality(graph1)$vector %>% sort(decreasing = T))
+temp_df_graph2006_2008 <- data.frame(factors = names(eigen_centrality(graph2006_2008)$vector %>% sort(decreasing = T)),
+                                    eigen2006_2008 = eigen_centrality(graph2006_2008)$vector %>% sort(decreasing = T))
+temp_df_graph2009_2011 <- data.frame(factors = names(eigen_centrality(graph2009_2011)$vector %>% sort(decreasing = T)),
+                                    eigen2009_2011 = eigen_centrality(graph2009_2011)$vector %>% sort(decreasing = T))
+temp_df_graph2012_2014 <- data.frame(factors = names(eigen_centrality(graph2012_2014)$vector %>% sort(decreasing = T)),
+                                    eigen2012_2014 = eigen_centrality(graph2012_2014)$vector %>% sort(decreasing = T))
+temp_df_graph2015_2017 <- data.frame(factors = names(eigen_centrality(graph2015_2017)$vector %>% sort(decreasing = T)),
+                                    eigen2015_2017 = eigen_centrality(graph2015_2017)$vector %>% sort(decreasing = T))
+temp_df_graph2018_2020 <- data.frame(factors = names(eigen_centrality(graph2018_2020)$vector %>% sort(decreasing = T)),
+                                    eigen2018_2020 = eigen_centrality(graph2018_2020)$vector %>% sort(decreasing = T))
+eigen_centrality <- temp_df_graph1 %>%
+  left_join(., temp_df_graph2006_2008, by = "factors") %>%
+  left_join(., temp_df_graph2009_2011, by = "factors") %>%
+  left_join(., temp_df_graph2012_2014, by = "factors") %>%
+  left_join(., temp_df_graph2015_2017, by = "factors") %>%
+  left_join(., temp_df_graph2018_2020, by = "factors")
+eigen_centrality %>% View
+
+
+temp_df_graph1 <- data.frame(factors = names(closeness(graph1) %>% sort()),
+                             closeness2006_2020 = closeness(graph1) %>% sort())
+temp_df_graph2006_2008 <- data.frame(factors = names(closeness(graph2006_2008) %>% sort()),
+                                    closeness2006_2008 = closeness(graph2006_2008) %>% sort())
+temp_df_graph2009_2011 <- data.frame(factors = names(closeness(graph2009_2011) %>% sort()),
+                                    closeness2009_2011 = closeness(graph2009_2011) %>% sort())
+temp_df_graph2012_2014 <- data.frame(factors = names(closeness(graph2012_2014) %>% sort()),
+                                    closeness2012_2014 = closeness(graph2012_2014) %>% sort())
+temp_df_graph2015_2017 <- data.frame(factors = names(closeness(graph2015_2017) %>% sort()),
+                                    closeness2015_2017 = closeness(graph2015_2017) %>% sort())
+temp_df_graph2018_2020 <- data.frame(factors = names(closeness(graph2018_2020) %>% sort()),
+                                    closeness2018_2020 = closeness(graph2018_2020) %>% sort())
+closeness_centrality <- temp_df_graph1 %>%
+  left_join(., temp_df_graph2006_2008, by = "factors") %>%
+  left_join(., temp_df_graph2009_2011, by = "factors") %>%
+  left_join(., temp_df_graph2012_2014, by = "factors") %>%
+  left_join(., temp_df_graph2015_2017, by = "factors") %>%
+  left_join(., temp_df_graph2018_2020, by = "factors")
+closeness_centrality %>% View
+
+
+# temp_df_graph1 <- data.frame(factors = names(harmonic_centrality(graph1) %>% sort(decreasing = T)),
+#                              harmonic2006_2020 = harmonic_centrality(graph1) %>% sort(decreasing = T))
+# temp_df_graph2006_2008 <- data.frame(factors = names(harmonic_centrality(graph2006_2008) %>% sort(decreasing = T)),
+#                                     harmonic2006_2008 = harmonic_centrality(graph2006_2008) %>% sort(decreasing = T))
+# temp_df_graph2009_2011 <- data.frame(factors = names(harmonic_centrality(graph2009_2011) %>% sort(decreasing = T)),
+#                                     harmonic2009_2011 = harmonic_centrality(graph2009_2011) %>% sort(decreasing = T))
+# temp_df_graph2012_2014 <- data.frame(factors = names(harmonic_centrality(graph2012_2014) %>% sort(decreasing = T)),
+#                                     harmonic2012_2014 = harmonic_centrality(graph2012_2014) %>% sort(decreasing = T))
+# temp_df_graph2015_2017 <- data.frame(factors = names(harmonic_centrality(graph2015_2017) %>% sort(decreasing = T)),
+#                                     harmonic2015_2017 = harmonic_centrality(graph2015_2017) %>% sort(decreasing = T))
+# temp_df_graph2018_2020 <- data.frame(factors = names(harmonic_centrality(graph2018_2020) %>% sort(decreasing = T)),
+#                                     harmonic2018_2020 = harmonic_centrality(graph2018_2020) %>% sort(decreasing = T))
+# harmonic_centrality <- temp_df_graph1 %>%
+#   left_join(., temp_df_graph2006_2008, by = "factors") %>%
+#   left_join(., temp_df_graph2009_2011, by = "factors") %>%
+#   left_join(., temp_df_graph2012_2014, by = "factors") %>%
+#   left_join(., temp_df_graph2015_2017, by = "factors") %>%
+#   left_join(., temp_df_graph2018_2020, by = "factors")
+# harmonic_centrality
+```
+
+## Counts, Percentages (Table 3) and Network Plots (Figure 2)
+
+### Table 3 (all time range)
+
+```{r}
+cohort_mapped_grouped2 <- cohort_mapped_grouped2 %>%
+  filter(TIME_DXDATE_ADMD >= 0, ADMD_DATE >= as.Date("2005-01-01"))
+
+(N = length(unique(cohort_mapped_grouped2$RFA_ID)))
+
+Table3 <- cohort_mapped_grouped2 %>%
+  filter(TIME_DXDATE_ADMD >= 0) %>%
+  group_by(comorbidities) %>%
+  summarise(n = length(unique(RFA_ID)),
+            `%` = round(n/N*100, 2)) %>%
+  left_join(., cohort_mapped_grouped2 %>% distinct(organ_system, comorbidities, ICD10_code), by = "comorbidities") %>%
+  arrange(organ_system) %>%
+  dplyr::select(organ_system, comorbidities, ICD10_code, n, `%`)
+
+Table3
+```
+
+### Figure 3 (all time range)
+
+```{r}
+n_comorbidities <- cohort_mapped_grouped2 %>%
+  group_by(RFA_ID, comorbidities) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = comorbidities, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+n_comorbidities
+```
+
+```{r}
+adj_matrix <- matrix(0, nrow = ncol(n_comorbidities) - 1, ncol(n_comorbidities) - 1)
+rownames(adj_matrix) <- colnames(n_comorbidities)[2:(ncol(n_comorbidities))]
+colnames(adj_matrix) <- colnames(n_comorbidities)[2:(ncol(n_comorbidities))]
+dim(adj_matrix)
+```
+
+```{r}
+freq <- n_comorbidities %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+adj_matrix %>% dim()
+```
+
+```{r}
+graph1 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph1 <- set_vertex_attr(graph1, "frequency", value = n_comorbidities %>% select(-RFA_ID) %>% colSums())
+vertex_attr(graph1)
+edge_attr(graph1)
+```
+
+```{r}
+temp_df <- data.frame(comorbidities = V(graph1)$name) %>%
+  left_join(., cohort_mapped_grouped2 %>% distinct(comorbidities, organ_system), by = "comorbidities")
+V(graph1)$group <- temp_df$organ_system
+```
+
+```{r}
+threshold <- 500
+
+graph1_del <- delete_edges(graph1, E(graph1)[E(graph1)$weight < threshold])
+graph1_del <- delete_vertices(graph1_del, V(graph1_del)[degree(graph1_del) == 0])
+```
+
+```{r}
+plot(graph2_2006_2008_del,
+     layout = layout_fixed2_2006_2008,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = 1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph2_2006_2008_del)$group),
+     vertex.frame.color = 'black',
+     edge.color = '#999999',
+     edge.width = scales::rescale(E(graph2_2006_2008_del)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of conditions\namong PWH in SC from 2006/01/01 to 2008/12/31')
+```
+
+```{r, fig.width=10, fig.height=8}
+set.seed(1)
+layout <- layout_with_kk(graph1_del)
+layout <- norm_coords(layout, ymin=-1, ymax=1, xmin=-1, xmax=1)
+
+jpeg("Figure 2_all time range.jpg", width = 5000, height = 4000, res = 400)
+plot(graph1_del,
+     layout = layout*1.5,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     # vertex.label.dist = 1,
+     vertex.label.dist = c(-2.3,0,0,0,0,
+                           -2.3,0,0,1,0,
+                           0,0,0,0,0,
+                           0,0,0,0,-2.3,
+                           0.5,0,0,0,0,
+                           0)+1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph1)$group),
+     vertex.frame.color = 'black',
+     edge.color = '#999999',
+     # edge.width = sqrt(E(graph1)$weight)/40,
+     edge.width = scales::rescale(E(graph1)$weight, to = c(0.5, 3.5)),
+     # edge.width = sqrt(vec)/40,
+     edge.curved = 0,
+     vertex.label.color = "black",
+     main = 'Comorbidity networks of conditions\namong PWH in SC between 2005/01/01 and 2020/12/31')
+dev.off()
+```
+
+```{r}
+# degree(graph1, mode = "all")
+# betweenness(graph1, directed = FALSE)
+eigen_centrality(graph1)$vector %>% sort(decreasing = T)
+closeness(graph1, mode = "all") %>% sort()
+harmonic_centrality(graph1) %>% sort(decreasing = T)
+```
+
+### Table 3 (2006 to 2020 by 3 years)
+
+```{r}
+Table3_3yr <- cohort_mapped_grouped2 %>%
+    filter(TIME_DXDATE_ADMD >= 0,
+           ADMD_DATE >= as.Date("2005-12-31")) %>%
+    mutate(ADMD_DATE_GP = cut(ADMD_DATE, breaks = as.Date(c("2005-12-31", "2008-12-31", "2011-12-31", "2014-12-31", "2017-12-31", "2020-12-31")),
+                              labels = c("2006-2008", "2009-2011", "2012-2014", "2015-2017", "2018-2020"))) %>%
+    group_by(ADMD_DATE_GP, ICD10_code) %>%
+    summarise(n = length(unique(RFA_ID))) %>%
+    pivot_wider(names_from = ADMD_DATE_GP, values_from = n) %>%
+    mutate(`%_2006-2008` = round(`2006-2008` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2008, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2005, "cumsum_death"])) * 100, 1),
+           `%_2009-2011` = round(`2009-2011` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2011, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2008, "cumsum_death"])) * 100, 1),
+           `%_2012-2014` = round(`2012-2014` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2014, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2011, "cumsum_death"])) * 100, 1),
+           `%_2015-2017` = round(`2015-2017` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2017, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2014, "cumsum_death"])) * 100, 1),
+           `%_2018-2020` = round(`2018-2020` / (as.numeric(cumsum_death_all[cumsum_death_all$year == 2020, "cumsum_all"]) - as.numeric(cumsum_death_all[cumsum_death_all$year == 2017, "cumsum_death"])) * 100, 1)) %>%
+  left_join(., cohort_mapped_grouped2 %>% distinct(organ_system, comorbidities, ICD10_code), by = "ICD10_code") %>%
+  dplyr::select(organ_system, comorbidities, ICD10_code:`%_2018-2020`) %>%
+  arrange(organ_system) %>%
+  mutate(increase = ifelse(`%_2006-2008` < `%_2009-2011` &
+                             `%_2009-2011` < `%_2012-2014` &
+                             `%_2012-2014` < `%_2015-2017` &
+                             `%_2015-2017` < `%_2018-2020`, 1, 0),
+         decrease = ifelse(`%_2006-2008` > `%_2009-2011` &
+                             `%_2009-2011` > `%_2012-2014` &
+                             `%_2012-2014` > `%_2015-2017` &
+                             `%_2015-2017` > `%_2018-2020`, 1, 0))
+
+Table3_3yr
+```
+
+```{r}
+Table3 %>%
+  left_join(., Table3_3yr, by = c("organ_system", "comorbidities", "ICD10_code")) %>%
+  mutate(n_arrange = n) %>%
+  mutate_at(vars(`%`, `%_2006-2008`:`%_2018-2020`), ~ sprintf("%.1f", .)) %>%
+  mutate_at(vars(n, `2006-2008`:`2018-2020`), ~ formatC(., big.mark = ",", format = "f", digits = 0)) %>%
+  mutate(`2006-2008` = paste0(`2006-2008`, " (", `%_2006-2008`, "%)"),
+         `2009-2011` = paste0(`2009-2011`, " (", `%_2009-2011`, "%)"),
+         `2012-2014` = paste0(`2012-2014`, " (", `%_2012-2014`, "%)"),
+         `2015-2017` = paste0(`2015-2017`, " (", `%_2015-2017`, "%)"),
+         `2018-2020` = paste0(`2018-2020`, " (", `%_2018-2020`, "%)"),
+         overall = paste0(n, " (", `%`, "%)")) %>%
+  arrange(desc(n_arrange)) %>%
+  dplyr::select(organ_system:ICD10_code, overall, `2006-2008`:`2018-2020`) %>% View()
+```
+
+### Figure 4 (2006 to 2020 by 3 years)
+
+```{r}
+cohort2_2006_2020_3 <- cohort_mapped_grouped2 %>%
+    filter(TIME_DXDATE_ADMD >= 0,
+           ADMD_DATE >= as.Date("2005-12-31")) %>%
+    mutate(ADMD_DATE_GP = cut(ADMD_DATE, breaks = as.Date(c("2005-12-31", "2008-12-31", "2011-12-31", "2014-12-31", "2017-12-31", "2020-12-31")),
+                              labels = c("2006-2008", "2009-2011", "2012-2014", "2015-2017", "2018-2020")))
+```
+
+```{r}
+n_diseases <- cohort2_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2006-2008") %>%
+  group_by(RFA_ID, comorbidities) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = comorbidities, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+freq_colnames_order <- colnames(freq)
+
+graph2_2006_2008 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2_2006_2008 <- set_vertex_attr(graph2_2006_2008, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+
+temp_df <- data.frame(comorbidities = V(graph2_2006_2008)$name) %>%
+  left_join(., cohort2_2006_2020_3 %>% distinct(comorbidities, organ_system), by = "comorbidities")
+V(graph2_2006_2008)$group <- temp_df$organ_system
+```
+
+```{r}
+n_diseases <- cohort2_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2009-2011") %>%
+  group_by(RFA_ID, comorbidities) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = comorbidities, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% dplyr::select(all_of(freq_colnames_order)) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+
+graph2_2009_2011 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2_2009_2011 <- set_vertex_attr(graph2_2009_2011, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+
+temp_df <- data.frame(comorbidities = V(graph2_2009_2011)$name) %>%
+  left_join(., cohort2_2006_2020_3 %>% distinct(comorbidities, organ_system), by = "comorbidities")
+V(graph2_2009_2011)$group <- temp_df$organ_system
+```
+
+```{r}
+n_diseases <- cohort2_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2012-2014") %>%
+  group_by(RFA_ID, comorbidities) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = comorbidities, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+freq_colnames_order <- colnames(freq)
+
+graph2_2012_2014 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2_2012_2014 <- set_vertex_attr(graph2_2012_2014, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+
+temp_df <- data.frame(comorbidities = V(graph2_2012_2014)$name) %>%
+  left_join(., cohort2_2006_2020_3 %>% distinct(comorbidities, organ_system), by = "comorbidities")
+V(graph2_2012_2014)$group <- temp_df$organ_system
+```
+
+```{r}
+n_diseases <- cohort2_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2015-2017") %>%
+  group_by(RFA_ID, comorbidities) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = comorbidities, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+freq_colnames_order <- colnames(freq)
+
+graph2_2015_2017 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2_2015_2017 <- set_vertex_attr(graph2_2015_2017, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+
+temp_df <- data.frame(comorbidities = V(graph2_2015_2017)$name) %>%
+  left_join(., cohort2_2006_2020_3 %>% distinct(comorbidities, organ_system), by = "comorbidities")
+V(graph2_2015_2017)$group <- temp_df$organ_system
+```
+
+```{r}
+n_diseases <- cohort2_2006_2020_3 %>%
+  filter(ADMD_DATE_GP == "2018-2020") %>%
+  group_by(RFA_ID, comorbidities) %>%
+  summarize(n_disease_cluster_code = n()) %>%
+  pivot_wider(names_from = comorbidities, values_from = n_disease_cluster_code) %>%
+  ungroup() %>%
+  mutate_all(~replace(., is.na(.), 0))
+
+adj_matrix <- matrix(0, nrow = ncol(n_diseases) - 1, ncol(n_diseases) - 1)
+rownames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+colnames(adj_matrix) <- colnames(n_diseases)[2:(ncol(n_diseases))]
+
+freq <- n_diseases %>% dplyr::select(-RFA_ID) %>% as.matrix()
+freq[freq > 0] <- 1
+
+for (i in 1:nrow(freq)) {
+  if (sum(freq[i, ]) > 1) {
+    temp <- names(freq[i, ][freq[i, ] == 1])
+    for (j in 1:(length(temp)-1)) {
+      for (k in (j+1):(length(temp))) {
+        adj_matrix[temp[j], temp[k]] <- adj_matrix[temp[j], temp[k]] + 1
+        adj_matrix[temp[k], temp[j]] <- adj_matrix[temp[k], temp[j]] + 1
+      }
+    }
+  }
+}
+freq_colnames_order <- colnames(freq)
+
+graph2_2018_2020 <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE, mode = 'undirected')
+graph2_2018_2020 <- set_vertex_attr(graph2_2018_2020, "frequency", value = n_diseases %>% select(-RFA_ID) %>% colSums())
+
+temp_df <- data.frame(comorbidities = V(graph2_2018_2020)$name) %>%
+  left_join(., cohort2_2006_2020_3 %>% distinct(comorbidities, organ_system), by = "comorbidities")
+V(graph2_2018_2020)$group <- temp_df$organ_system
+```
+
+```{r}
+threshold <- 250
+
+graph2_2006_2008_del <- delete_edges(graph2_2006_2008, E(graph2_2006_2008)[E(graph2_2006_2008)$weight < threshold])
+graph2_2006_2008_del <- delete_vertices(graph2_2006_2008_del, V(graph2_2006_2008_del)[degree(graph2_2006_2008_del) == 0])
+
+graph2_2009_2011_del <- delete_edges(graph2_2009_2011, E(graph2_2009_2011)[E(graph2_2009_2011)$weight < threshold])
+graph2_2009_2011_del <- delete_vertices(graph2_2009_2011_del, V(graph2_2009_2011_del)[degree(graph2_2009_2011_del) == 0])
+
+graph2_2012_2014_del <- delete_edges(graph2_2012_2014, E(graph2_2012_2014)[E(graph2_2012_2014)$weight < threshold])
+graph2_2012_2014_del <- delete_vertices(graph2_2012_2014_del, V(graph2_2012_2014_del)[degree(graph2_2012_2014_del) == 0])
+
+graph2_2015_2017_del <- delete_edges(graph2_2015_2017, E(graph2_2015_2017)[E(graph2_2015_2017)$weight < threshold])
+graph2_2015_2017_del <- delete_vertices(graph2_2015_2017_del, V(graph2_2015_2017_del)[degree(graph2_2015_2017_del) == 0])
+
+graph2_2018_2020_del <- delete_edges(graph2_2018_2020, E(graph2_2018_2020)[E(graph2_2018_2020)$weight < threshold])
+graph2_2018_2020_del <- delete_vertices(graph2_2018_2020_del, V(graph2_2018_2020_del)[degree(graph2_2018_2020_del) == 0])
+
+all_vertices <- unique(c(
+  V(graph2_2006_2008_del)$name,
+  V(graph2_2009_2011_del)$name,
+  V(graph2_2012_2014_del)$name,
+  V(graph2_2015_2017_del)$name,
+  V(graph2_2018_2020_del)$name
+))
+
+`%!in%` <- Negate(`%in%`)
+
+graph2_2006_2008 <- delete_vertices(graph2_2006_2008, V(graph2_2006_2008)[V(graph2_2006_2008)$name %!in% all_vertices])
+```
+
+```{r}
+# Generate a layout for the first graph
+set.seed(2)
+layout_3 <- layout_with_dh(graph2_2006_2008)
+layout_3 <- norm_coords(layout_3, ymin=-1, ymax=1, xmin=-1, xmax=1)
+
+# Map the layout to the node IDs
+node_positions <- data.frame(name = V(graph2_2006_2008)$name, x = layout_3[,1], y = layout_3[,2])
+
+# Function to apply fixed positions to a graph based on node IDs
+apply_fixed_layout <- function(graph, node_positions) {
+  layout <- matrix(NA, nrow = vcount(graph), ncol = 2)
+  for (i in 1:vcount(graph)) {
+    node_name <- V(graph)$name[i]
+    pos <- node_positions[node_positions$name == node_name, c("x", "y")]
+    if (nrow(pos) == 1) {
+      layout[i,] <- as.numeric(pos)
+    } else {
+      stop(paste("Node", node_name, "is not found in node_positions."))
+    }
+  }
+  return(layout)
+}
+
+# Apply the fixed layout to both graphs
+layout_fixed2_2006_2008 <- apply_fixed_layout(graph2_2006_2008_del, node_positions)
+layout_fixed2_2009_2011 <- apply_fixed_layout(graph2_2009_2011_del, node_positions)
+layout_fixed2_2012_2014 <- apply_fixed_layout(graph2_2012_2014_del, node_positions)
+layout_fixed2_2015_2017 <- apply_fixed_layout(graph2_2015_2017_del, node_positions)
+layout_fixed2_2018_2020 <- apply_fixed_layout(graph2_2018_2020_del, node_positions)
+```
+
+```{r, fig.width=10, fig.height=8}
+percentage <- 0.25
+
+# Apply this function to calculate edge colors for each consecutive period
+edge_colors2_2006_2008_vs_2009_2011 <- get_edge_colors(graph2_2006_2008_del, graph2_2009_2011_del)
+edge_colors2_2009_2011_vs_2012_2014 <- get_edge_colors(graph2_2009_2011_del, graph2_2012_2014_del)
+edge_colors2_2012_2014_vs_2015_2017 <- get_edge_colors(graph2_2012_2014_del, graph2_2015_2017_del)
+edge_colors2_2015_2017_vs_2018_2020 <- get_edge_colors(graph2_2015_2017_del, graph2_2018_2020_del)
+```
+
+```{r, fig.width=10, fig.height=8}
+edge.width_to <- c(0.5, 3.5)
+
+jpeg("Figure 2_2006-2008.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2_2006_2008_del,
+     layout = layout_fixed2_2006_2008,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = 1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph2_2006_2008_del)$group),
+     vertex.frame.color = 'black',
+     edge.color = '#999999',
+     edge.width = scales::rescale(E(graph2_2006_2008_del)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of conditions\namong PWH in SC from 2006/01/01 to 2008/12/31')
+dev.off()
+
+jpeg("Figure 2_2009-2011.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2_2009_2011_del,
+     layout = layout_fixed2_2009_2011,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = 1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph2_2009_2011_del)$group),
+     vertex.frame.color = 'black',
+     edge.color = edge_colors2_2006_2008_vs_2009_2011,
+     edge.width = scales::rescale(E(graph2_2009_2011_del)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of conditions\namong PWH in SC from 2009/01/01 to 2011/12/31')
+dev.off()
+
+jpeg("Figure 2_2012-2014.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2_2012_2014_del,
+     layout = layout_fixed2_2012_2014,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = 1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph2_2009_2011_del)$group),
+     vertex.frame.color = 'black',
+     edge.color = edge_colors2_2009_2011_vs_2012_2014,
+     edge.width = scales::rescale(E(graph2_2009_2011_del)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of conditions\namong PWH in SC from 2012/01/01 to 2014/12/31')
+dev.off()
+
+jpeg("Figure 2_2015-2017.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2_2015_2017_del,
+     layout = layout_fixed2_2015_2017,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = 1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph2_2009_2011_del)$group),
+     vertex.frame.color = 'black',
+     edge.color = edge_colors2_2012_2014_vs_2015_2017,
+     edge.width = scales::rescale(E(graph2_2009_2011_del)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of conditions\namong PWH in SC from 2015/01/01 to 2017/12/31')
+dev.off()
+
+jpeg("Figure 2_2018-2020.jpg", width = 5000, height = 4000, res = 400)
+plot(graph2_2018_2020_del,
+     layout = layout_fixed2_2018_2020,
+     vertex.size = 5,
+     vertex.label.cex = 1,
+     vertex.label.dist = 1,
+     vertex.label.font = 2,
+     vertex.shape = 'square',
+     vertex.color = as.factor(V(graph2_2009_2011_del)$group),
+     vertex.frame.color = 'black',
+     edge.color = edge_colors2_2015_2017_vs_2018_2020,
+     edge.width = scales::rescale(E(graph2_2009_2011_del)$weight, to = edge.width_to),
+     edge.curved = 0,
+     vertex.label.color = "black",
+     rescale = F,
+     main = 'Comorbidity networks of conditions\namong PWH in SC from 2018/01/01 to 2020/12/31')
+dev.off()
+```
+
+```{r}
+vec <- c(
+  closeness(graph2_2006_2008_del, mode = "all"),
+  closeness(graph2_2009_2011_del, mode = "all"),
+  closeness(graph2_2012_2014_del, mode = "all"),
+  closeness(graph2_2015_2017_del, mode = "all"),
+  closeness(graph2_2018_2020_del, mode = "all")
+)
+summed_vec <- tapply(vec, names(vec), sum)
+summed_vec %>% sort(decreasing = T)
+```
+
+
+
+
